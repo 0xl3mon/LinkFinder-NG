@@ -108,3 +108,22 @@ ENV/
 
 # PyCharm's configuration files
 .idea/
+
+# Test files and temporary data
+test_*.js
+*.tmp
+*.temp
+
+# Output files
+output.html
+results/
+endpoints.txt
+js_urls.txt
+
+# IDE files
+.vscode/
+*.swp
+*.swo
+
+# OS files
+Thumbs.db

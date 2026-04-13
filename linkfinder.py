@@ -21,9 +21,13 @@ except ImportError:
     readBytesCustom = BytesIO
 
 try:
-    from urllib.request import Request, urlopen
+    # Python 3
+    from urllib.request import Request, urlopen, build_opener, install_opener, ProxyHandler, HTTPBasicAuthHandler
+    from urllib.error import URLError
 except ImportError:
-    from urllib2 import Request, urlopen
+    # Python 2 fallback (si fuera necesario, pero ya es obsoleto)
+    from urllib2 import Request, urlopen, build_opener, install_opener, ProxyHandler
+    from urllib2 import URLError
 
 # Regex used
 regex_str = r"""
@@ -83,6 +87,38 @@ def parser_input(input):
     Parse Input
     '''
 
+    # Method 0 - Read from stdin and process immediately (like bash script)
+    if input == "-":
+        try:
+            import sys
+            processed_any = False
+            for line in sys.stdin:
+                line = line.strip()
+                if line and line.startswith(('http://', 'https://')):
+                    processed_any = True
+                    # Process each URL immediately like the bash script does
+                    print(f"\033[32m[+]\033[0m URL: \033[33m{line}\033[0m")
+                    try:
+                        file = send_request(line)
+                        if file:
+                            endpoints = parser_file(file, regex_str, 0, args.regex)  # mode=0 for CLI
+                            # Show endpoints without URL prefix (URL already shown above)
+                            for endpoint in endpoints:
+                                endpoint_link = html.escape(endpoint["link"]).encode(
+                                    'ascii', 'ignore').decode('utf8')
+                                print(endpoint_link)
+                    except Exception as e:
+                        # Skip errors silently for faster processing
+                        pass
+        except (KeyboardInterrupt, EOFError):
+            pass
+        
+        if not processed_any:
+            parser_error("No valid URLs found in stdin")
+        
+        # Return empty list since we already processed everything
+        return []
+
     # Method 1 - URL
     if input.startswith(('http://', 'https://',
                          'file://', 'ftp://', 'ftps://')):
@@ -118,7 +154,7 @@ be found (maybe you forgot to add http/https).")]
 
 def send_request(url):
     '''
-    Send requests with Requests
+    Send requests with optional SSL verification and proxy support
     '''
     q = Request(url)
 
@@ -130,12 +166,26 @@ def send_request(url):
     q.add_header('Accept-Encoding', 'gzip')
     q.add_header('Cookie', args.cookies)
 
+    # Selección de contexto SSL
+    sslcontext = ssl._create_unverified_context() if args.ignore_ssl else ssl.create_default_context()
+
+    # Configuración de proxy y autenticación
+    if args.proxy:
+        proxy_handler = ProxyHandler({'http': args.proxy, 'https': args.proxy})
+        if args.proxy_auth:
+            proxy_user, proxy_pass = args.proxy_auth.split(':', 1)
+            auth_handler = HTTPBasicAuthHandler()
+            auth_handler.add_password(None, args.proxy, proxy_user, proxy_pass)
+            opener = build_opener(proxy_handler, auth_handler)
+        else:
+            opener = build_opener(proxy_handler)
+        install_opener(opener)
+
     try:
-        sslcontext = ssl.create_default_context()
         response = urlopen(q, timeout=args.timeout, context=sslcontext)
-    except:
-        sslcontext = ssl.create_default_context()
-        response = urlopen(q, timeout=args.timeout, context=sslcontext)
+    except Exception as e:
+        # Don't print connection errors for faster processing
+        return ""
 
     if response.info().get('Content-Encoding') == 'gzip':
         data = GzipFile(fileobj=readBytesCustom(response.read())).read()
@@ -182,6 +232,70 @@ def getContext(list_matches, content, include_delimiter=0, context_delimiter_str
 
     return items
 
+def is_noise_endpoint(endpoint):
+    '''
+    Filter out common noise patterns while preserving important endpoints
+    '''
+    endpoint = endpoint.lower().strip()
+    
+    # Skip empty or very short endpoints
+    if len(endpoint) < 2:
+        return True
+    
+    # Comprehensive timezone patterns
+    timezone_patterns = [
+        # Continents
+        'africa/', 'america/', 'europe/', 'asia/', 'pacific/', 'indian/', 'atlantic/',
+        'antarctica/', 'arctic/',
+        # Common timezone prefixes
+        'us/', 'canada/', 'mexico/', 'brazil/', 'chile/', 'gmt', 'utc', 'est', 'pst', 'cst', 'mst',
+        # SystemV timezones
+        'systemv/',
+        # Specific common timezones that might not match continent patterns
+        'cet', 'eet', 'wet', 'jst', 'kst', 'ist', 'hkt', 'sgt', 'aest', 'nzst'
+    ]
+    
+    # More comprehensive timezone matching
+    if any(endpoint.startswith(tz) for tz in timezone_patterns):
+        return True
+    
+    # Match timezone format patterns (Continent/City)
+    if '/' in endpoint and len(endpoint.split('/')) == 2:
+        continent, city = endpoint.split('/')
+        # Check if it looks like a timezone (continent is known and city is capitalized)
+        known_continents = ['africa', 'america', 'europe', 'asia', 'pacific', 'indian', 'atlantic', 'antarctica', 'arctic']
+        if continent in known_continents and city and city[0].isupper():
+            return True
+    
+    # Date format patterns
+    date_patterns = [
+        'mm/dd/yyyy', 'dd/mm/yyyy', 'yyyy/mm/dd', 'dd/m/yyyy', 'mm/d/yyyy',
+        'd/m/yyyy', 'm/d/yyyy', 'yyyy/m/d', 'yyyy-mm-dd', 'dd-mm-yyyy'
+    ]
+    if endpoint in date_patterns:
+        return True
+    
+    # Static file extensions (but keep if they're in interesting paths)
+    static_extensions = ['.png', '.jpg', '.jpeg', '.gif', '.css', '.ico', '.svg', '.woff', '.ttf', '.eot']
+    if any(endpoint.endswith(ext) for ext in static_extensions):
+        # Keep if it's in an API-like path or has parameters
+        if not any(keyword in endpoint for keyword in ['/api/', '/v1/', '/v2/', '/admin/', '?', '&']):
+            return True
+    
+    # Generic/test paths
+    generic_paths = [
+        './', '../', '/a/', '/a/b', '/a/i', '/abc/', 'test/', 'example.com',
+        'localhost', '127.0.0.1', 'http://www.w3.org/', 'https://www.w3.org/'
+    ]
+    if any(endpoint.startswith(generic) or endpoint == generic.rstrip('/') for generic in generic_paths):
+        return True
+    
+    # Very generic single words/letters
+    if len(endpoint) <= 3 and endpoint.isalpha():
+        return True
+    
+    return False
+
 def parser_file(content, regex_str, mode=1, more_regex=None, no_dup=1):
     '''
     Parse Input
@@ -221,9 +335,13 @@ def parser_file(content, regex_str, mode=1, more_regex=None, no_dup=1):
                 no_dup_items.append(item)
         items = no_dup_items
 
-    # Match Regex
+    # Match Regex and optionally filter noise
     filtered_items = []
     for item in items:
+        # Skip noise endpoints only if --filter is enabled
+        if args.filter and is_noise_endpoint(item["link"]):
+            continue
+            
         # Remove other capture groups from regex results
         if more_regex:
             if re.search(more_regex, item["link"]):
@@ -233,13 +351,18 @@ def parser_file(content, regex_str, mode=1, more_regex=None, no_dup=1):
 
     return filtered_items
 
-def cli_output(endpoints):
+def cli_output(endpoints, source_url=None):
     '''
     Output to CLI
     '''
     for endpoint in endpoints:
-        print(html.escape(endpoint["link"]).encode(
-            'ascii', 'ignore').decode('utf8'))
+        endpoint_link = html.escape(endpoint["link"]).encode(
+            'ascii', 'ignore').decode('utf8')
+        if source_url:
+            print(f"[{source_url}] {endpoint_link}")
+        else:
+            print(endpoint_link)
+
 
 def html_save(html):
     '''
@@ -293,8 +416,9 @@ if __name__ == "__main__":
                         action="store_true")
     parser.add_argument("-i", "--input",
                         help="Input a: URL, file or folder. \
-                        For folders a wildcard can be used (e.g. '/*.js').",
-                        required="True", action="store")
+                        For folders a wildcard can be used (e.g. '/*.js'). \
+                        Use '-' to read URLs from stdin.",
+                        required=False, action="store", default="-")
     parser.add_argument("-o", "--output",
                         help="Where to save the file, \
                         including file name. Default: output.html",
@@ -309,13 +433,21 @@ if __name__ == "__main__":
     parser.add_argument("-c", "--cookies",
                         help="Add cookies for authenticated JS files",
                         action="store", default="")
-    default_timeout = 10
+    default_timeout = 5
     parser.add_argument("-t", "--timeout",
                         help="How many seconds to wait for the server to send data before giving up (default: " + str(default_timeout) + " seconds)",
                         default=default_timeout, type=int, metavar="<seconds>")
+    ##### Custom
+    parser.add_argument('--ignore-ssl', action='store_true',
+                    help='Ignorar errores de certificado SSL')
+    parser.add_argument('--proxy', help='Proxy URL (ej: http://host:port)')
+    parser.add_argument('--proxy-auth', help='Credenciales proxy user:pass')
+    parser.add_argument('--filter', action='store_true',
+                    help='Enable noise filtering (remove timezones, date formats, static files, etc.)')
+    #------
     args = parser.parse_args()
 
-    if args.input[-1:] == "/":
+    if args.input != "-" and args.input[-1:] == "/":
         args.input = args.input[:-1]
 
     mode = 1
@@ -325,14 +457,18 @@ if __name__ == "__main__":
     # Convert input to URLs or JS files
     urls = parser_input(args.input)
 
-    # Convert URLs to JS
+    # Convert URLs to JS (skip if already processed via stdin)
     output = ''
+    if not urls:  # If empty list (stdin was processed), exit early
+        sys.exit(0)
+        
     for url in urls:
         if not args.burp:
             try:
                 file = send_request(url)
             except Exception as e:
-                parser_error("invalid input defined or SSL error: %s" % e)
+                print(f"[!] Error procesando {url}: {e}")
+                continue
         else:
             file = url['js']
             url = url['url']
@@ -350,7 +486,7 @@ if __name__ == "__main__":
                     file = send_request(endpoint)
                     new_endpoints = parser_file(file, regex_str, mode, args.regex)
                     if args.output == 'cli':
-                        cli_output(new_endpoints)
+                        cli_output(new_endpoints, endpoint)
                     else:
                         output += '''
                         <h1>File: <a href="%s" target="_blank" rel="nofollow noopener noreferrer">%s</a></h1>
@@ -376,7 +512,12 @@ if __name__ == "__main__":
                     continue
 
         if args.output == 'cli':
-            cli_output(endpoints)
+            # Show file header first, then endpoints below (like stdin format)
+            print(f"\033[32m[+]\033[0m File: \033[33m{url}\033[0m")
+            for endpoint in endpoints:
+                endpoint_link = html.escape(endpoint["link"]).encode(
+                    'ascii', 'ignore').decode('utf8')
+                print(endpoint_link)
         else:
             output += '''
                 <h1>File: <a href="%s" target="_blank" rel="nofollow noopener noreferrer">%s</a></h1>
